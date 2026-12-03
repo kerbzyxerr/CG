@@ -1,0 +1,4 @@
+build*/
+*.spv
+compile_commands.json
+imgui.ini
