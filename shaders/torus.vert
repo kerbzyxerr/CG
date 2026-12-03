@@ -1,12 +1,16 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "uniforms.glsl"
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 color;
-layout(set = 0, binding = 0, std140) uniform Object {
-    mat4 mvp;
-    vec4 tint;
-} object;
-layout(location = 0) out vec3 vertexColor;
+layout(location = 2) in vec3 normal;
+layout(location = 0) out vec3 worldPosition;
+layout(location = 1) out vec3 worldNormal;
+layout(location = 2) out vec3 vertexColor;
 void main() {
-    gl_Position = object.mvp * vec4(position, 1.0);
-    vertexColor = color * object.tint.rgb;
+    vec4 world = object.model * vec4(position, 1.0);
+    worldPosition = world.xyz;
+    worldNormal = mat3(object.normalMatrix) * normal;
+    vertexColor = color;
+    gl_Position = scene.viewProjection * world;
 }

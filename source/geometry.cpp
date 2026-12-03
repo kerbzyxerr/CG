@@ -22,7 +22,8 @@ Mesh makeTorus(float majorRadius, float minorRadius, uint32_t rings, uint32_t si
                                      (majorRadius + minorRadius * std::cos(v)) * std::sin(u)};
             const glm::vec3 normalized =
                 position / glm::vec3(majorRadius + minorRadius, minorRadius, majorRadius + minorRadius);
-            mesh.vertices.push_back({position, glm::vec3(0.5f) + 0.5f * normalized});
+            const glm::vec3 normal{std::cos(v) * std::cos(u), std::sin(v), std::cos(v) * std::sin(u)};
+            mesh.vertices.push_back({position, glm::vec3(0.5f) + 0.5f * normalized, normal});
             const uint32_t a = i * sides + j;
             const uint32_t b = ((i + 1) % rings) * sides + j;
             const uint32_t c = ((i + 1) % rings) * sides + (j + 1) % sides;
@@ -34,4 +35,13 @@ Mesh makeTorus(float majorRadius, float minorRadius, uint32_t rings, uint32_t si
     return mesh;
 }
 
+Mesh makeCube() {
+    Mesh mesh;
+    mesh.vertices = {{{-1, -1, -1}, {1, 1, 1}}, {{1, -1, -1}, {1, 1, 1}}, {{1, 1, -1}, {1, 1, 1}},
+                     {{-1, 1, -1}, {1, 1, 1}},  {{-1, -1, 1}, {1, 1, 1}}, {{1, -1, 1}, {1, 1, 1}},
+                     {{1, 1, 1}, {1, 1, 1}},    {{-1, 1, 1}, {1, 1, 1}}};
+    mesh.indices = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 4, 7, 0, 7, 3,
+                    1, 2, 6, 1, 6, 5, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2};
+    return mesh;
+}
 } // namespace geometry

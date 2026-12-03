@@ -111,7 +111,7 @@ if(GLSLC_FOUND)
 		add_custom_command(
 			OUTPUT ${SHADER_BINARY_PATH}
 			COMMAND glslc ${SHADER_SOURCE} -o ${SHADER_BINARY_PATH}
-			DEPENDS ${SHADER_SOURCE}
+			DEPENDS ${SHADER_SOURCE} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/uniforms.glsl
 			COMMENT "Compiling ${SHADER_FILE} shader"
 		)
 
@@ -120,6 +120,8 @@ if(GLSLC_FOUND)
 
 	compile_shader(torus.vert)
 	compile_shader(torus.frag)
+	compile_shader(unlit.vert)
+	compile_shader(unlit.frag)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

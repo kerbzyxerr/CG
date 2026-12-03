@@ -6,132 +6,181 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <exception>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
 #include <iostream>
-#include <exception>
+#include <vector>
 
 namespace application {
 namespace {
-constexpr size_t maxObjects = 3;
+constexpr size_t objectCount = 3;
 struct Object {
     glm::vec3 position{};
     glm::vec3 rotation{35, 0, 15};
     glm::vec3 scale{1};
-    glm::vec3 color{1};
-    bool animated = true;
-    float speed = 0.7f;
-    float radius = 1.0f;
-    float height = 0.5f;
-    float phase = 0;
+    glm::vec3 albedo{1};
+    glm::vec3 specular{0.5f};
+    float shininess = 32;
+    bool animated = false;
+    float speed = 0.7f, radius = 1, height = 0.5f, phase = 0;
     double elapsed = 0;
 };
-struct alignas(16) Uniform {
-    glm::mat4 mvp;
-    glm::vec4 tint;
+struct PointLight {
+    glm::vec3 position{-3, 2, 2};
+    glm::vec3 color{1, 0.55f, 0.25f};
+    float intensity = 8;
 };
-static_assert(sizeof(Uniform) == 80);
-std::array<Object, maxObjects> objects;
-std::array<graphics::Buffer, maxObjects> uniforms;
-std::array<VkDescriptorSet, maxObjects> descriptorSets{};
-graphics::Buffer vertices, indices;
-VkDescriptorSetLayout descriptorLayout{};
-VkDescriptorPool descriptorPool{};
-VkPipelineLayout pipelineLayout{};
-VkPipeline pipeline{};
-uint32_t indexCount = 0;
-constexpr float majorRadius = 1.2f, minorRadius = 0.4f;
-constexpr int rings = 64, sides = 24;
+struct SpotLight {
+    glm::vec3 position{3, 3, 3};
+    glm::vec3 direction{-0.8f, -1, -1};
+    glm::vec3 color{0.35f, 0.65f, 1};
+    float intensity = 25;
+    float innerAngle = 16, outerAngle = 28;
+};
+struct alignas(16) SceneUniform {
+    glm::mat4 viewProjection;
+    glm::vec4 camera, ambient, direction, directionalColor;
+    glm::uvec4 lightCounts;
+};
+struct alignas(16) ModelUniform {
+    glm::mat4 model, normalMatrix;
+    glm::vec4 albedo, specular, parameters;
+};
+struct alignas(16) PointUniform {
+    glm::vec4 position, color;
+};
+struct alignas(16) SpotUniform {
+    glm::vec4 position, direction, color, angles;
+};
+struct alignas(16) MarkerUniform {
+    glm::mat4 mvp;
+    glm::vec4 color;
+};
+static_assert(sizeof(SceneUniform) == 144 && sizeof(ModelUniform) == 176);
+static_assert(sizeof(PointUniform) == 32 && sizeof(SpotUniform) == 64 && sizeof(MarkerUniform) == 80);
+
+std::array<Object, objectCount> objects;
+std::vector<PointLight> pointLights{PointLight{}};
+std::vector<SpotLight> spotLights{SpotLight{}};
+glm::vec3 cameraPosition{0, 3.8f, 13};
+float cameraYaw = -90, cameraPitch = -16, cameraRoll = 0, fov = 50;
+bool perspective = true, paused = true, showLights = true;
+float orthoSize = 5;
+glm::vec3 ambientColor{1}, directionalDirection{-0.5f, -1, -0.4f}, directionalColor{1};
+float ambientIntensity = 0.15f, directionalIntensity = 0.7f;
 int selected = 0;
-bool perspective = true, paused = false;
-constexpr float fov = 45, orthoHeight = 4.0f, distance = 11.0f;
-constexpr float yaw = 20, pitch = 24;
 double previousTime = -1;
 
-void initializeObjects() {
-    for (size_t i = 0; i < maxObjects; ++i) {
-        objects[i] = {};
-        objects[i].position.x = (static_cast<float>(i) - 1) * 3.5f;
-        objects[i].rotation = {35, static_cast<float>(i) * 25, 15};
-        objects[i].phase = static_cast<float>(i) * 2.1f;
-    }
-    objects[0].color = {1.0f, 0.75f, 0.45f};
-    objects[1].color = {0.5f, 1.0f, 0.8f};
-    objects[2].color = {0.7f, 0.65f, 1.0f};
+graphics::Buffer vertices, indices, cubeVertices, cubeIndices, sceneBuffer, pointBuffer, spotBuffer,
+    lineBuffer;
+std::array<graphics::Buffer, objectCount> modelBuffers;
+VkDeviceSize pointCapacity = 0, spotCapacity = 0, lineCapacity = 0;
+uint32_t indexCount = 0, cubeIndexCount = 0;
+VkDescriptorSetLayout sceneLayout{}, modelLayout{};
+VkDescriptorPool descriptorPool{};
+VkDescriptorSet sceneSet{};
+std::array<VkDescriptorSet, objectCount> modelSets{};
+VkPipelineLayout pipelineLayout{}, markerLayout{};
+VkPipeline pipeline{}, markerPipeline{}, linePipeline{};
+
+glm::vec3 normalized(const glm::vec3& value, glm::vec3 fallback = {0, -1, 0}) {
+    const float squared = glm::dot(value, value);
+    return squared > 1e-8f ? value / std::sqrt(squared) : fallback;
 }
 
-void createMesh() {
-    const auto mesh = geometry::makeTorus(majorRadius, minorRadius, static_cast<uint32_t>(rings),
-                                          static_cast<uint32_t>(sides));
-    graphics::Buffer nextVertices{}, nextIndices{};
-    try {
-        nextVertices = graphics::createBuffer(mesh.vertices.size() * sizeof(geometry::Vertex),
-                                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        nextIndices =
-            graphics::createBuffer(mesh.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        graphics::writeBuffer(nextVertices, mesh.vertices.data(),
-                              mesh.vertices.size() * sizeof(geometry::Vertex));
-        graphics::writeBuffer(nextIndices, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
-    } catch (...) {
-        graphics::destroyBuffer(nextVertices);
-        graphics::destroyBuffer(nextIndices);
-        throw;
+void uploadMesh(const geometry::Mesh& mesh, graphics::Buffer& vertexBuffer, graphics::Buffer& indexBuffer,
+                uint32_t& count) {
+    vertexBuffer = graphics::createBuffer(mesh.vertices.size() * sizeof(geometry::Vertex),
+                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    indexBuffer =
+        graphics::createBuffer(mesh.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    graphics::writeBuffer(vertexBuffer, mesh.vertices.data(),
+                          mesh.vertices.size() * sizeof(geometry::Vertex));
+    graphics::writeBuffer(indexBuffer, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+    count = static_cast<uint32_t>(mesh.indices.size());
+}
+
+bool ensureBuffer(graphics::Buffer& buffer, VkDeviceSize& capacity, VkDeviceSize required,
+                  VkBufferUsageFlags usage) {
+    if (required <= capacity) {
+        return false;
     }
-    graphics::destroyBuffer(vertices);
-    graphics::destroyBuffer(indices);
-    vertices = nextVertices;
-    indices = nextIndices;
-    indexCount = static_cast<uint32_t>(mesh.indices.size());
+    const VkDeviceSize size = std::max(required, capacity * 2);
+    auto replacement = graphics::createBuffer(size, usage);
+    graphics::destroyBuffer(buffer);
+    buffer = replacement;
+    capacity = size;
+    return true;
+}
+
+void bindBuffer(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, const graphics::Buffer& buffer,
+                VkDeviceSize size) {
+    const VkDescriptorBufferInfo info{buffer.handle, 0, size};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                     .dstSet = set,
+                                     .dstBinding = binding,
+                                     .descriptorCount = 1,
+                                     .descriptorType = type,
+                                     .pBufferInfo = &info};
+    vkUpdateDescriptorSets(graphics::internal::context.device, 1, &write, 0, nullptr);
 }
 
 void createDescriptors() {
     const auto device = graphics::internal::context.device;
-    const VkDescriptorSetLayoutBinding binding{.binding = 0,
-                                               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                               .descriptorCount = 1,
-                                               .stageFlags = VK_SHADER_STAGE_VERTEX_BIT};
-    const VkDescriptorSetLayoutCreateInfo layout{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                 .bindingCount = 1,
-                                                 .pBindings = &binding};
-    graphics::check(vkCreateDescriptorSetLayout(device, &layout, nullptr, &descriptorLayout),
-                    "Descriptor layout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, maxObjects};
+    const VkDescriptorSetLayoutBinding bindings[]{
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    const VkDescriptorSetLayoutCreateInfo sceneInfo{.sType =
+                                                        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                    .bindingCount = 3,
+                                                    .pBindings = bindings};
+    graphics::check(vkCreateDescriptorSetLayout(device, &sceneInfo, nullptr, &sceneLayout), "Scene layout");
+    const VkDescriptorSetLayoutCreateInfo modelInfo{.sType =
+                                                        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                    .bindingCount = 1,
+                                                    .pBindings = bindings};
+    graphics::check(vkCreateDescriptorSetLayout(device, &modelInfo, nullptr, &modelLayout), "Model layout");
+    const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, objectCount + 1},
+                                       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
     const VkDescriptorPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                          .maxSets = maxObjects,
-                                          .poolSizeCount = 1,
-                                          .pPoolSizes = &size};
+                                          .maxSets = objectCount + 1,
+                                          .poolSizeCount = 2,
+                                          .pPoolSizes = sizes};
     graphics::check(vkCreateDescriptorPool(device, &pool, nullptr, &descriptorPool), "Descriptor pool");
-    std::array<VkDescriptorSetLayout, maxObjects> layouts;
-    layouts.fill(descriptorLayout);
+    std::array<VkDescriptorSetLayout, objectCount + 1> layouts;
+    layouts.fill(modelLayout);
+    layouts[0] = sceneLayout;
+    std::array<VkDescriptorSet, objectCount + 1> sets;
     const VkDescriptorSetAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                                .descriptorPool = descriptorPool,
-                                               .descriptorSetCount = maxObjects,
+                                               .descriptorSetCount = objectCount + 1,
                                                .pSetLayouts = layouts.data()};
-    graphics::check(vkAllocateDescriptorSets(device, &allocate, descriptorSets.data()), "Descriptor sets");
-    for (size_t i = 0; i < maxObjects; ++i) {
-        uniforms[i] = graphics::createBuffer(sizeof(Uniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        const VkDescriptorBufferInfo buffer{uniforms[i].handle, 0, sizeof(Uniform)};
-        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                         .dstSet = descriptorSets[i],
-                                         .dstBinding = 0,
-                                         .descriptorCount = 1,
-                                         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                         .pBufferInfo = &buffer};
-        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    graphics::check(vkAllocateDescriptorSets(device, &allocate, sets.data()), "Descriptor sets");
+    sceneSet = sets[0];
+    sceneBuffer = graphics::createBuffer(sizeof(SceneUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    bindBuffer(sceneSet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sceneBuffer, sizeof(SceneUniform));
+    ensureBuffer(pointBuffer, pointCapacity, sizeof(PointUniform), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    ensureBuffer(spotBuffer, spotCapacity, sizeof(SpotUniform), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    bindBuffer(sceneSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pointBuffer, pointCapacity);
+    bindBuffer(sceneSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, spotBuffer, spotCapacity);
+    for (size_t i = 0; i < objectCount; ++i) {
+        modelSets[i] = sets[i + 1];
+        modelBuffers[i] = graphics::createBuffer(sizeof(ModelUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        bindBuffer(modelSets[i], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, modelBuffers[i], sizeof(ModelUniform));
     }
 }
 
-void createPipeline() {
-    const auto &context = graphics::internal::context;
-    const VkPipelineLayoutCreateInfo layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                            .setLayoutCount = 1,
-                                            .pSetLayouts = &descriptorLayout};
-    graphics::check(vkCreatePipelineLayout(context.device, &layout, nullptr, &pipelineLayout),
-                    "Pipeline layout");
+VkPipeline createPipeline(bool unlit, VkPrimitiveTopology topology, VkPipelineLayout layout) {
+    const auto& context = graphics::internal::context;
     VkShaderModule vertex{}, fragment{};
+    VkPipeline result{};
     try {
-        vertex = graphics::loadShader("shaders/torus.vert.spv");
-        fragment = graphics::loadShader("shaders/torus.frag.spv");
+        vertex = graphics::loadShader(unlit ? "shaders/unlit.vert.spv" : "shaders/torus.vert.spv");
+        fragment = graphics::loadShader(unlit ? "shaders/unlit.frag.spv" : "shaders/torus.frag.spv");
         const VkPipelineShaderStageCreateInfo stages[]{
             {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
              .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -145,16 +194,16 @@ void createPipeline() {
                                                       VK_VERTEX_INPUT_RATE_VERTEX};
         const VkVertexInputAttributeDescription attributes[]{
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(geometry::Vertex, position)},
-            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(geometry::Vertex, color)}};
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(geometry::Vertex, color)},
+            {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(geometry::Vertex, normal)}};
         const VkPipelineVertexInputStateCreateInfo input{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             .vertexBindingDescriptionCount = 1,
             .pVertexBindingDescriptions = &binding,
-            .vertexAttributeDescriptionCount = 2,
+            .vertexAttributeDescriptionCount = unlit ? 1u : 3u,
             .pVertexAttributeDescriptions = attributes};
         const VkPipelineInputAssemblyStateCreateInfo assembly{
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topology};
         const VkPipelineViewportStateCreateInfo viewport{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
             .viewportCount = 1,
@@ -162,7 +211,7 @@ void createPipeline() {
         const VkPipelineRasterizationStateCreateInfo raster{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
             .polygonMode = VK_POLYGON_MODE_FILL,
-            .cullMode = VK_CULL_MODE_BACK_BIT,
+            .cullMode = unlit ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT,
             .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
             .lineWidth = 1};
         const VkPipelineMultisampleStateCreateInfo sampling{
@@ -171,8 +220,8 @@ void createPipeline() {
         const VkPipelineDepthStencilStateCreateInfo depth{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
             .depthTestEnable = VK_TRUE,
-            .depthWriteEnable = VK_TRUE,
-            .depthCompareOp = VK_COMPARE_OP_LESS};
+            .depthWriteEnable = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
         const VkPipelineColorBlendAttachmentState attachment{
             .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
                               VK_COLOR_COMPONENT_A_BIT};
@@ -180,11 +229,11 @@ void createPipeline() {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
             .attachmentCount = 1,
             .pAttachments = &attachment};
-        const VkDynamicState dynamicStates[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         const VkPipelineDynamicStateCreateInfo dynamic{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
             .dynamicStateCount = 2,
-            .pDynamicStates = dynamicStates};
+            .pDynamicStates = states};
         const VkGraphicsPipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                                 .stageCount = 2,
                                                 .pStages = stages,
@@ -196,11 +245,10 @@ void createPipeline() {
                                                 .pDepthStencilState = &depth,
                                                 .pColorBlendState = &blend,
                                                 .pDynamicState = &dynamic,
-                                                .layout = pipelineLayout,
+                                                .layout = layout,
                                                 .renderPass = context.render_pass};
-        graphics::check(
-            vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
-            "Graphics pipeline");
+        graphics::check(vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &info, nullptr, &result),
+                        "Graphics pipeline");
     } catch (...) {
         if (vertex) {
             vkDestroyShaderModule(context.device, vertex, nullptr);
@@ -212,9 +260,26 @@ void createPipeline() {
     }
     vkDestroyShaderModule(context.device, vertex, nullptr);
     vkDestroyShaderModule(context.device, fragment, nullptr);
+    return result;
 }
 
-glm::mat4 modelMatrix(const Object &object) {
+void createPipelines() {
+    const auto device = graphics::internal::context.device;
+    const VkDescriptorSetLayout layouts[]{sceneLayout, modelLayout};
+    const VkPipelineLayoutCreateInfo layout{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = layouts};
+    graphics::check(vkCreatePipelineLayout(device, &layout, nullptr, &pipelineLayout), "Pipeline layout");
+    const VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(MarkerUniform)};
+    const VkPipelineLayoutCreateInfo marker{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                            .pushConstantRangeCount = 1,
+                                            .pPushConstantRanges = &range};
+    graphics::check(vkCreatePipelineLayout(device, &marker, nullptr, &markerLayout), "Marker layout");
+    pipeline = createPipeline(false, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, pipelineLayout);
+    markerPipeline = createPipeline(true, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, markerLayout);
+    linePipeline = createPipeline(true, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, markerLayout);
+}
+
+glm::mat4 modelMatrix(const Object& object) {
     auto position = object.position;
     auto rotation = glm::radians(object.rotation);
     if (object.animated) {
@@ -229,18 +294,130 @@ glm::mat4 modelMatrix(const Object &object) {
     model = glm::rotate(model, rotation.x, {1, 0, 0});
     return glm::scale(model, object.scale);
 }
+
+glm::mat4 viewProjection(float aspect) {
+    const float yaw = glm::radians(cameraYaw), pitch = glm::radians(cameraPitch);
+    const glm::vec3 forward{std::cos(pitch) * std::cos(yaw), std::sin(pitch),
+                            std::cos(pitch) * std::sin(yaw)};
+    const glm::vec3 up =
+        glm::vec3(glm::rotate(glm::mat4(1), glm::radians(cameraRoll), forward) * glm::vec4(0, 1, 0, 0));
+    const auto view = glm::lookAt(cameraPosition, cameraPosition + forward, up);
+    auto projection = perspective ? glm::perspective(glm::radians(fov), aspect, 0.1f, 100.0f)
+                                  : glm::ortho(-orthoSize * aspect, orthoSize * aspect, -orthoSize, orthoSize,
+                                               0.1f, 100.0f);
+    projection[1][1] *= -1;
+    return projection * view;
+}
+
+void appendCone(std::vector<geometry::Vertex>& lines, const SpotLight& light) {
+    const auto add = [&](glm::vec3 a, glm::vec3 b) {
+        lines.push_back({a, {1, 1, 1}});
+        lines.push_back({b, {1, 1, 1}});
+    };
+    const glm::vec3 direction = normalized(light.direction);
+    const glm::vec3 reference = std::abs(direction.y) > 0.95f ? glm::vec3(1, 0, 0) : glm::vec3(0, 1, 0);
+    const glm::vec3 right = normalized(glm::cross(direction, reference));
+    const glm::vec3 up = glm::cross(right, direction);
+    constexpr float length = 3;
+    const auto center = light.position + length * direction;
+    const float radius = length * std::tan(glm::radians(light.outerAngle));
+    add(light.position, center);
+    for (int i = 0; i < 32; ++i) {
+        const float a = glm::two_pi<float>() * static_cast<float>(i) / 32;
+        const float b = glm::two_pi<float>() * static_cast<float>(i + 1) / 32;
+        const auto first = center + radius * (right * std::cos(a) + up * std::sin(a));
+        const auto second = center + radius * (right * std::cos(b) + up * std::sin(b));
+        add(first, second);
+        if (i % 4 == 0) {
+            add(light.position, first);
+        }
+    }
+}
+
+void lightControls() {
+    if (ImGui::CollapsingHeader("Ambient light")) {
+        ImGui::ColorEdit3("Ambient color", &ambientColor.x);
+        ImGui::SliderFloat("Ambient intensity", &ambientIntensity, 0, 1, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp);
+    }
+    if (ImGui::CollapsingHeader("Directional light")) {
+        ImGui::DragFloat3("Direction", &directionalDirection.x, 0.02f);
+        ImGui::ColorEdit3("Light color", &directionalColor.x);
+        ImGui::SliderFloat("Light intensity", &directionalIntensity, 0, 5, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp);
+    }
+    if (ImGui::CollapsingHeader("Point lights")) {
+        if (ImGui::Button("Add point light")) {
+            pointLights.emplace_back();
+        }
+        for (size_t i = 0; i < pointLights.size(); ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::TreeNode("point", "Point light %zu", i + 1)) {
+                auto& light = pointLights[i];
+                ImGui::DragFloat3("Position", &light.position.x, 0.05f);
+                ImGui::ColorEdit3("Color", &light.color.x);
+                ImGui::SliderFloat("Intensity", &light.intensity, 0, 100, "%.2f",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                if (ImGui::Button("Remove point")) {
+                    pointLights.erase(pointLights.begin() + static_cast<std::ptrdiff_t>(i));
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    break;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+    if (ImGui::CollapsingHeader("Spot lights")) {
+        if (ImGui::Button("Add spot light")) {
+            spotLights.emplace_back();
+        }
+        for (size_t i = 0; i < spotLights.size(); ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::TreeNode("spot", "Spot light %zu", i + 1)) {
+                auto& light = spotLights[i];
+                ImGui::DragFloat3("Position", &light.position.x, 0.05f);
+                ImGui::DragFloat3("Direction", &light.direction.x, 0.02f);
+                ImGui::ColorEdit3("Color", &light.color.x);
+                ImGui::SliderFloat("Intensity", &light.intensity, 0, 100, "%.2f",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat("Inner angle", &light.innerAngle, 0, light.outerAngle, "%.1f deg",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat("Outer angle", &light.outerAngle, light.innerAngle, 85, "%.1f deg",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                if (ImGui::Button("Remove spot")) {
+                    spotLights.erase(spotLights.begin() + static_cast<std::ptrdiff_t>(i));
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    break;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+}
 } // namespace
 
 bool initialize() {
     try {
-        initializeObjects();
+        for (size_t i = 0; i < objectCount; ++i) {
+            objects[i].position.x = (static_cast<float>(i) - 1) * 2.8f;
+            objects[i].rotation = {35, static_cast<float>(i) * 25, 15};
+            objects[i].phase = static_cast<float>(i) * 2.1f;
+        }
+        objects[0].albedo = {1, 0.75f, 0.45f};
+        objects[1].albedo = {0.5f, 1, 0.8f};
+        objects[2].albedo = {0.7f, 0.65f, 1};
         ImGui::GetIO().IniFilename = nullptr;
         ImGui::StyleColorsDark();
         createDescriptors();
-        createPipeline();
-        createMesh();
+        createPipelines();
+        uploadMesh(geometry::makeTorus(1.2f, 0.4f, 64, 24), vertices, indices, indexCount);
+        uploadMesh(geometry::makeCube(), cubeVertices, cubeIndices, cubeIndexCount);
         return true;
-    } catch (const std::exception &error) {
+    } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         shutdown();
         return false;
@@ -251,79 +428,140 @@ void shutdown() {
     const auto device = graphics::internal::context.device;
     vkDeviceWaitIdle(device);
     vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipeline(device, markerPipeline, nullptr);
+    vkDestroyPipeline(device, linePipeline, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vkDestroyPipelineLayout(device, markerLayout, nullptr);
     vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-    vkDestroyDescriptorSetLayout(device, descriptorLayout, nullptr);
-    for (auto &buffer : uniforms) {
+    vkDestroyDescriptorSetLayout(device, sceneLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, modelLayout, nullptr);
+    for (auto& buffer : modelBuffers) {
         graphics::destroyBuffer(buffer);
     }
-    graphics::destroyBuffer(vertices);
-    graphics::destroyBuffer(indices);
+    for (auto* buffer : {&vertices, &indices, &cubeVertices, &cubeIndices, &sceneBuffer, &pointBuffer,
+                         &spotBuffer, &lineBuffer}) {
+        graphics::destroyBuffer(*buffer);
+    }
 }
 
 void update(double time) {
     const double dt = previousTime < 0 ? 0 : std::clamp(time - previousTime, 0.0, 0.1);
     previousTime = time;
     ImGui::SetNextWindowPos({14, 14}, ImGuiCond_Always);
-    ImGui::SetNextWindowSize({320, std::max(ImGui::GetIO().DisplaySize.y - 28, 120.0f)}, ImGuiCond_Always);
+    ImGui::SetNextWindowSize({330, std::max(ImGui::GetIO().DisplaySize.y - 28, 120.0f)}, ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(1);
-    ImGui::Begin("Lab 1 | Variant 7: Torus", nullptr,
+    ImGui::Begin("Lab 2: Camera and Lighting", nullptr,
                  ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-    ImGui::Checkbox("Perspective", &perspective);
-    ImGui::SliderInt("Object", &selected, 0, static_cast<int>(maxObjects) - 1);
-    auto &object = objects[static_cast<size_t>(selected)];
-    if (ImGui::CollapsingHeader("Transform and color", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::DragFloat3("Position", &object.position.x, 0.02f, -12, 12);
-        ImGui::DragFloat3("Rotation", &object.rotation.x, 0.5f, -360, 360);
-        ImGui::DragFloat3("Scale", &object.scale.x, 0.01f, 0.1f, 3);
-        ImGui::ColorEdit3("Tint", &object.color.x);
+    if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::DragFloat3("Eye position", &cameraPosition.x, 0.05f);
+        ImGui::SliderFloat("Yaw", &cameraYaw, -180, 180, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Pitch", &cameraPitch, -89, 89, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Roll", &cameraRoll, -180, 180, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::Checkbox("Perspective", &perspective);
+        if (perspective) {
+            ImGui::SliderFloat("FOV", &fov, 20, 100, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        } else {
+            ImGui::SliderFloat("Ortho size", &orthoSize, 1, 15, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        }
     }
-    if (ImGui::CollapsingHeader("Animation", ImGuiTreeNodeFlags_DefaultOpen)) {
+    lightControls();
+    ImGui::Checkbox("Show light sources", &showLights);
+    if (ImGui::CollapsingHeader("Model and material", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderInt("Object", &selected, 0, static_cast<int>(objectCount) - 1, "%d",
+                         ImGuiSliderFlags_AlwaysClamp);
+        auto& object = objects[static_cast<size_t>(selected)];
+        ImGui::DragFloat3("Position", &object.position.x, 0.02f);
+        ImGui::DragFloat3("Rotation", &object.rotation.x, 0.5f);
+        ImGui::DragFloat3("Scale", &object.scale.x, 0.01f, 0.1f, 3, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::ColorEdit3("Albedo", &object.albedo.x);
+        ImGui::ColorEdit3("Specular", &object.specular.x);
+        ImGui::SliderFloat("Shininess", &object.shininess, 1, 256, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+    }
+    if (ImGui::CollapsingHeader("Animation")) {
+        auto& object = objects[static_cast<size_t>(selected)];
         ImGui::Checkbox("Animate object", &object.animated);
         if (ImGui::Button(paused ? "Play all" : "Pause all")) {
             paused = !paused;
         }
-        ImGui::SliderFloat("Speed", &object.speed, 0, 3, "%.2f rad/s");
+        ImGui::SliderFloat("Speed", &object.speed, 0, 3);
         ImGui::SliderFloat("Orbit radius", &object.radius, 0, 3);
         ImGui::SliderFloat("Orbit height", &object.height, 0, 2);
     }
     ImGui::End();
     if (!paused) {
-        for (int i = 0; i < static_cast<int>(maxObjects); ++i) {
-            if (objects[i].animated) {
-                objects[i].elapsed += dt * objects[i].speed;
+        for (auto& object : objects) {
+            if (object.animated) {
+                object.elapsed += dt * object.speed;
             }
         }
     }
 }
 
-void render(const graphics::internal::FrameData &frame) {
-    // prepare() has waited for the previous frame's fence. Host writes are safe here.
-    const auto &context = graphics::internal::context;
+void render(const graphics::internal::FrameData& frame) {
+    // prepare() has waited for the previous frame before any GPU buffer is changed.
+    std::vector<PointUniform> pointData;
+    std::vector<SpotUniform> spotData;
+    std::vector<geometry::Vertex> lines;
+    for (const auto& light : pointLights) {
+        pointData.push_back({glm::vec4(light.position, 1), glm::vec4(light.color, light.intensity)});
+    }
+    for (const auto& light : spotLights) {
+        spotData.push_back(
+            {glm::vec4(light.position, 1),
+             glm::vec4(normalized(light.direction), 0),
+             glm::vec4(light.color, light.intensity),
+             {std::cos(glm::radians(light.innerAngle)), std::cos(glm::radians(light.outerAngle)), 0, 0}});
+        if (showLights) {
+            appendCone(lines, light);
+        }
+    }
+    if (ensureBuffer(pointBuffer, pointCapacity, std::max(pointData.size(), size_t(1)) * sizeof(PointUniform),
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        bindBuffer(sceneSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pointBuffer, pointCapacity);
+    }
+    if (ensureBuffer(spotBuffer, spotCapacity, std::max(spotData.size(), size_t(1)) * sizeof(SpotUniform),
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        bindBuffer(sceneSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, spotBuffer, spotCapacity);
+    }
+    if (!pointData.empty()) {
+        graphics::writeBuffer(pointBuffer, pointData.data(), pointData.size() * sizeof(PointUniform));
+    }
+    if (!spotData.empty()) {
+        graphics::writeBuffer(spotBuffer, spotData.data(), spotData.size() * sizeof(SpotUniform));
+    }
+    if (!lines.empty()) {
+        ensureBuffer(lineBuffer, lineCapacity, lines.size() * sizeof(geometry::Vertex),
+                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        graphics::writeBuffer(lineBuffer, lines.data(), lines.size() * sizeof(geometry::Vertex));
+    }
+    const auto& context = graphics::internal::context;
     const float width = static_cast<float>(context.swapchain_extent.width);
     const float height = static_cast<float>(context.swapchain_extent.height);
-    const float panel = std::min(348.0f * ImGui::GetIO().DisplayFramebufferScale.x, width * 0.7f);
+    const float panel = std::min(358.0f * ImGui::GetIO().DisplayFramebufferScale.x, width * 0.7f);
     const float sceneWidth = std::max(width - panel, 1.0f);
-    const float aspect = sceneWidth / height;
-    const float azimuth = glm::radians(yaw), elevation = glm::radians(pitch);
-    const float fit = std::max(1.0f, 1.5f / aspect);
-    const glm::vec3 eye = distance * fit *
-                          glm::vec3(std::cos(elevation) * std::sin(azimuth), std::sin(elevation),
-                                    std::cos(elevation) * std::cos(azimuth));
-    const auto view = glm::lookAt(eye, glm::vec3(0), glm::vec3(0, 1, 0));
-    auto projection = perspective ? glm::perspective(glm::radians(fov), aspect, 0.1f, 100.0f)
-                                  : glm::ortho(-orthoHeight * fit * aspect, orthoHeight * fit * aspect,
-                                               -orthoHeight * fit, orthoHeight * fit, 0.1f, 100.0f);
-    projection[1][1] *= -1; // Vulkan framebuffer Y points down; depth is [0, 1].
-    for (int i = 0; i < static_cast<int>(maxObjects); ++i) {
-        const Uniform data{projection * view * modelMatrix(objects[i]), glm::vec4(objects[i].color, 1)};
-        graphics::writeBuffer(uniforms[i], &data, sizeof(data));
+    const auto vp = viewProjection(sceneWidth / height);
+    const SceneUniform scene{
+        vp,
+        glm::vec4(cameraPosition, 1),
+        glm::vec4(ambientColor, ambientIntensity),
+        glm::vec4(normalized(directionalDirection), 0),
+        glm::vec4(directionalColor, directionalIntensity),
+        {static_cast<uint32_t>(pointData.size()), static_cast<uint32_t>(spotData.size()), 0, 0}};
+    graphics::writeBuffer(sceneBuffer, &scene, sizeof(scene));
+    for (size_t i = 0; i < objectCount; ++i) {
+        const auto model = modelMatrix(objects[i]);
+        const ModelUniform data{model,
+                                glm::transpose(glm::inverse(model)),
+                                glm::vec4(objects[i].albedo, 1),
+                                glm::vec4(objects[i].specular, 1),
+                                {objects[i].shininess, 0, 0, 0}};
+        graphics::writeBuffer(modelBuffers[i], &data, sizeof(data));
     }
-    graphics::check(vkResetCommandBuffer(frame.command_buffer, 0), "Reset command buffer");
+    graphics::check(vkResetCommandBuffer(frame.command_buffer, 0), "Reset commands");
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    graphics::check(vkBeginCommandBuffer(frame.command_buffer, &begin), "Begin command buffer");
-    const VkClearValue clear[]{{.color = {{0.025f, 0.035f, 0.055f, 1}}}, {.depthStencil = {1, 0}}};
+    graphics::check(vkBeginCommandBuffer(frame.command_buffer, &begin), "Begin commands");
+    const VkClearValue clear[]{{.color = {{0.018f, 0.025f, 0.04f, 1}}}, {.depthStencil = {1, 0}}};
     const VkRenderPassBeginInfo pass{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                      .renderPass = context.render_pass,
                                      .framebuffer = frame.framebuffer,
@@ -332,19 +570,47 @@ void render(const graphics::internal::FrameData &frame) {
                                      .pClearValues = clear};
     vkCmdBeginRenderPass(frame.command_buffer, &pass, VK_SUBPASS_CONTENTS_INLINE);
     const VkViewport viewport{panel, 0, sceneWidth, height, 0, 1};
-    const VkRect2D scissor{.offset = {0, 0}, .extent = context.swapchain_extent};
+    const VkRect2D scissor{.extent = context.swapchain_extent};
     vkCmdSetViewport(frame.command_buffer, 0, 1, &viewport);
     vkCmdSetScissor(frame.command_buffer, 0, 1, &scissor);
     vkCmdBindPipeline(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(frame.command_buffer, 0, 1, &vertices.handle, &offset);
     vkCmdBindIndexBuffer(frame.command_buffer, indices.handle, 0, VK_INDEX_TYPE_UINT32);
-    for (int i = 0; i < static_cast<int>(maxObjects); ++i) {
-        vkCmdBindDescriptorSets(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1,
-                                &descriptorSets[i], 0, nullptr);
+    vkCmdBindDescriptorSets(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1,
+                            &sceneSet, 0, nullptr);
+    for (size_t i = 0; i < objectCount; ++i) {
+        vkCmdBindDescriptorSets(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
+                                &modelSets[i], 0, nullptr);
         vkCmdDrawIndexed(frame.command_buffer, indexCount, 1, 0, 0, 0);
     }
+    if (showLights) {
+        vkCmdBindPipeline(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, markerPipeline);
+        vkCmdBindVertexBuffers(frame.command_buffer, 0, 1, &cubeVertices.handle, &offset);
+        vkCmdBindIndexBuffer(frame.command_buffer, cubeIndices.handle, 0, VK_INDEX_TYPE_UINT32);
+        const auto marker = [&](glm::vec3 position, glm::vec3 color) {
+            const auto model = glm::scale(glm::translate(glm::mat4(1), position), glm::vec3(0.1f));
+            const MarkerUniform data{vp * model, glm::vec4(color, 1)};
+            vkCmdPushConstants(frame.command_buffer, markerLayout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                               sizeof(data), &data);
+            vkCmdDrawIndexed(frame.command_buffer, cubeIndexCount, 1, 0, 0, 0);
+        };
+        for (const auto& light : pointLights) {
+            marker(light.position, light.color);
+        }
+        for (const auto& light : spotLights) {
+            marker(light.position, light.color);
+        }
+        if (!lines.empty()) {
+            vkCmdBindPipeline(frame.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, linePipeline);
+            vkCmdBindVertexBuffers(frame.command_buffer, 0, 1, &lineBuffer.handle, &offset);
+            const MarkerUniform data{vp, glm::vec4(1)};
+            vkCmdPushConstants(frame.command_buffer, markerLayout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                               sizeof(data), &data);
+            vkCmdDraw(frame.command_buffer, static_cast<uint32_t>(lines.size()), 1, 0, 0);
+        }
+    }
     vkCmdEndRenderPass(frame.command_buffer);
-    graphics::check(vkEndCommandBuffer(frame.command_buffer), "End command buffer");
+    graphics::check(vkEndCommandBuffer(frame.command_buffer), "End commands");
 }
 } // namespace application
