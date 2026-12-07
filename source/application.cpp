@@ -608,7 +608,7 @@ void recordShadow(VkCommandBuffer command, graphics::Image& depth, const glm::ma
         command, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         first ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-        first ? 0u : VK_ACCESS_SHADER_READ_BIT,
+        first ? VkAccessFlags{0} : VkAccessFlags{VK_ACCESS_SHADER_READ_BIT},
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     const VkRenderingAttachmentInfo attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                                .imageView = depth.view,
@@ -744,7 +744,7 @@ void update(double time) {
         ImGui::ColorEdit3("Specular", &object.specular.x);
         ImGui::SliderFloat("Shininess", &object.shininess, 1, 256, "%.1f", ImGuiSliderFlags_AlwaysClamp);
     }
-    if (ImGui::CollapsingHeader("Animation")) {
+    if (selected < static_cast<int>(objectCount) - 1 && ImGui::CollapsingHeader("Animation")) {
         auto& object = objects[static_cast<size_t>(selected)];
         ImGui::Checkbox("Animate object", &object.animated);
         if (ImGui::Button(paused ? "Play all" : "Pause all")) {
@@ -756,7 +756,8 @@ void update(double time) {
     }
     ImGui::End();
     if (!paused) {
-        for (auto& object : objects) {
+        for (size_t i = 0; i < objectCount - 1; ++i) {
+            auto& object = objects[i];
             if (object.animated) {
                 object.elapsed += dt * object.speed;
             }
