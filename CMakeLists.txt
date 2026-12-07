@@ -59,6 +59,12 @@ FetchContent_Declare(vulkan_headers
     GIT_TAG v1.4.321)
 FetchContent_MakeAvailable(vulkan_headers)
 set(Vulkan_INCLUDE_DIR "${vulkan_headers_SOURCE_DIR}/include" CACHE PATH "Vulkan headers" FORCE)
+FetchContent_Declare(stb
+    GIT_SHALLOW TRUE
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799)
+FetchContent_MakeAvailable(stb)
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${stb_SOURCE_DIR})
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 FetchContent_Declare(glm
     GIT_SHALLOW TRUE
@@ -122,6 +128,7 @@ if(GLSLC_FOUND)
 	compile_shader(torus.frag)
 	compile_shader(unlit.vert)
 	compile_shader(unlit.frag)
+	compile_shader(shadow.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

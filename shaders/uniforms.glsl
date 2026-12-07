@@ -5,6 +5,9 @@ layout(std140, set = 0, binding = 0) uniform Scene {
     vec4 direction;
     vec4 directionalColor;
     uvec4 lightCounts;
+    mat4 sunMatrix;
+    mat4 spotMatrix;
+    vec4 shadows;
 } scene;
 layout(std140, set = 1, binding = 0) uniform Model {
     mat4 model;

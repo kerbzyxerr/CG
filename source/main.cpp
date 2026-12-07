@@ -18,7 +18,7 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "CG Lab 2 - Camera and Lighting - Torus";
+constexpr char default_window_title[] = "CG Labs 3 and 4 - Textures and Shadows";
 
 GLFWwindow *glfw_window;
 

@@ -9,6 +9,7 @@ struct Vertex {
     glm::vec3 position;
     glm::vec3 color;
     glm::vec3 normal{0, 1, 0};
+    glm::vec2 texcoord{};
 };
 
 struct Mesh {
@@ -18,4 +19,5 @@ struct Mesh {
 
 Mesh makeTorus(float majorRadius, float minorRadius, uint32_t rings, uint32_t sides);
 Mesh makeCube();
+Mesh makePlane();
 } // namespace geometry
